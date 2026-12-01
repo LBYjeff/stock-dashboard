@@ -179,7 +179,8 @@ def summ_list(rec):
 
 
 # ================================================================ 每檔股票
-def stock_payload(c: str) -> dict | None:
+def stock_payload(c: str, lite: bool = False) -> dict | None:
+    """lite=True：只給終端機版搜尋用的精簡明細（3 個月 K 線、預測、訊號、籌碼），不含各模型走勢圖與檢討。"""
     px = S.load_prices(c)
     if px.empty or len(px) < 160:
         return None
@@ -193,8 +194,10 @@ def stock_payload(c: str) -> dict | None:
     stt = {h: S.load_state(c, h) for h in EV.HS}
     dates = D.next_sessions(px.attrs.get("cal"), px.index[-1], 20)
 
-    figs = {"k3": fig_json(kline_fig(ind.iloc[-63:], tw)), "k6": fig_json(kline_fig(ind.iloc[-126:], tw)),
-            "k12": fig_json(kline_fig(ind.iloc[-250:], tw)), "hist": fig_json(history_fig(px, hl))}
+    figs = {"k3": fig_json(kline_fig(ind.iloc[-63:], tw))}
+    if not lite:
+        figs |= {"k6": fig_json(kline_fig(ind.iloc[-126:], tw)), "k12": fig_json(kline_fig(ind.iloc[-250:], tw)),
+                 "hist": fig_json(history_fig(px, hl))}
 
     # 各模型的預測圖（規則型態線 ＋ 該模型的預估路徑）
     w5, w20 = EV.weights_for(c, True)
@@ -203,7 +206,7 @@ def stock_payload(c: str) -> dict | None:
     if tr:
         signals = [{"dir": s["dir"], "name": s["name"], "kind": s["kind"], "w": s["w"], "note": s["note"]}
                    for s in tr["signals"]]
-        for m, f in fcs.items():
+        for m, f in ({} if lite else fcs).items():
             tr2 = dict(tr)
             tr2["proj"] = path_df(f["close"], f["p5"], f["lo5"], f["hi5"], dates, 5)
             tr2["proj20"] = path_df(f["close"], f["p20"], f["lo20"], f["hi20"], dates, 20)
@@ -228,7 +231,7 @@ def stock_payload(c: str) -> dict | None:
 
     # 檢討：四種模型的回溯成績、冠軍的失敗原因、初報告
     review = {}
-    base = S.load_rule_rec(c, px)
+    base = pd.DataFrame() if lite else S.load_rule_rec(c, px)
     if not base.empty:
         base = base.iloc[-500:]
         cal = {h: stt[h].get("calib") for h in EV.HS}
@@ -273,7 +276,7 @@ def stock_payload(c: str) -> dict | None:
         "states": {str(h): {"champion": stt[h].get("champion"), "metrics": stt[h].get("metrics"),
                             "importance": (stt[h].get("importance") or [])[:6], "n_train": stt[h].get("n_train")}
                    for h in EV.HS},
-        "signals": signals, "chips": chips, "review": review, "figs": figs,
+        "signals": signals, "chips": chips, "review": review, "figs": figs, "lite": lite,
         "support": tr["support"] if tr else None, "resistance": tr["resistance"] if tr else None,
     })
 
@@ -325,6 +328,35 @@ def build_ranking(watch: list[str], top: int = 10) -> tuple[dict, set]:
     return clean(rank), need
 
 
+# ================================================================ 搜尋索引
+def build_index(watch: list[str], has_page: set) -> list:
+    """所有可搜尋的股票：代號、名稱、市場、收盤、漲跌、最佳模型預測。沒有明細頁的另外產生精簡明細。"""
+    uni = S.load_universe()
+    pool = list(dict.fromkeys(watch + uni["台股"] + uni["美股"]))
+    out, n_lite = [], 0
+    for c in pool:
+        try:
+            px = S.load_prices(c)
+            if len(px) < 2:
+                continue
+            fc = (S.load_forecasts(c) or {}).get("champion") or {}
+            close, prev = float(px["Close"].iloc[-1]), float(px["Close"].iloc[-2])
+            if c not in has_page and len(px) >= 160:
+                p = stock_payload(c, lite=True)
+                if p:
+                    (SITE / "data" / f"{c}.json").write_text(json.dumps(p, ensure_ascii=False, separators=(",", ":")),
+                                                             encoding="utf-8")
+                    has_page.add(c)
+                    n_lite += 1
+            out.append({"code": c, "name": S.get_meta(c).get("name") or c, "tw": D.is_tw(c), "date": px.index[-1],
+                        "close": close, "pct": (close / prev - 1) * 100, "page": c in has_page,
+                        **{k: fc.get(k) for k in ("p5", "p20", "lo5", "hi5", "lo20", "hi20", "dir5", "dir20", "high_vol")}})
+        except Exception as e:
+            print(f"  搜尋索引略過 {c}：{e}")
+    print(f"  搜尋索引 {len(out)} 檔（精簡明細 {n_lite} 檔）")
+    return clean(out)
+
+
 # ================================================================ 主程式
 def build(repo: str = "") -> Path:
     cfg = S.load_cfg()
@@ -367,6 +399,9 @@ def build(repo: str = "") -> Path:
     for c in extra:                                              # 不在自選股的只留明細頁，不放進首頁清單
         stocks.pop(c, None)
 
+    # 搜尋索引（終端機版用）：股票池＋自選股，沒有完整明細頁的補一份精簡明細
+    index = build_index(codes, set(codes) | set(extra))
+
     now = dt.datetime.now()
     market = {}
     for nm, sym in (("台股", "^TWII"), ("美股", "^GSPC")):
@@ -380,7 +415,7 @@ def build(repo: str = "") -> Path:
         except Exception as e:
             print(f"  大盤環境 {sym} 略過：{e}")
     summary = {"updated": now.strftime("%Y-%m-%d %H:%M"), "repo": repo, "lists": cfg["watchlists"], "market": market,
-               "rank": rank, "stocks": stocks, "model_names": P.MODEL_NAME}
+               "rank": rank, "stocks": stocks, "model_names": P.MODEL_NAME, "index": index}
     (SITE / "data" / "summary.json").write_text(json.dumps(clean(summary), ensure_ascii=False), encoding="utf-8")
     (SITE / ".nojekyll").write_text("")
     print(f"網站已產生：{SITE}（{len(codes)} 檔，{sum(f.stat().st_size for f in SITE.rglob('*') if f.is_file()) / 1e6:.1f} MB）")
